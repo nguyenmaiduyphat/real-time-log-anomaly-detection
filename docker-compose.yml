@@ -28,7 +28,6 @@ services:
         limits:
           memory: 4G
 
-  # Step 4 (Background): Spark Structured Streaming reading Kafka & writing predictions to MongoDB Atlas
   spark-detector:
     build: .
     container_name: bigdata_spark_detector
@@ -38,16 +37,17 @@ services:
         condition: service_healthy
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DATA_DIR=/app/data
     volumes:
       - shared_models:/app/models
+      - ./data:/app/data
     deploy:
       resources:
         limits:
           memory: 16G
     command: >
-      sh -c "while [ ! -f /app/models/log_anomaly_pipeline.joblib ]; do sleep 3; done && python 4_spark_streaming_detector.py"
+      sh -c "while [ ! -f /app/models/log_anomaly_pipeline.joblib ]; do sleep 3; done && python spark_streaming_detector.py"
 
-  # Steps 1 -> 2 -> 3 -> Cleanup Loop (Background): Upload 575,061 docs -> Train -> Kafka Producer -> Drop & Next Batch
   rolling-orchestrator:
     build: .
     container_name: bigdata_rolling_orchestrator
@@ -57,18 +57,23 @@ services:
         condition: service_healthy
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - DATA_DIR=/app/data
     volumes:
       - shared_models:/app/models
+      - ./data:/app/data
     command: python run_rolling_pipeline.py
 
-  # Step 5 (Foreground UI): Streamlit Dashboard displaying MongoDB Atlas data in real time
   streamlit-ui:
     build: .
     container_name: bigdata_streamlit_ui
     restart: unless-stopped
     ports:
       - "8505:8501"
-    command: streamlit run 5_streamlit_dashboard.py --server.address=0.0.0.0 --server.port=8501
+    environment:
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+    command: streamlit run streamlit_dashboard.py --server.address=0.0.0.0 --server.port=8501
 
 volumes:
   shared_models:

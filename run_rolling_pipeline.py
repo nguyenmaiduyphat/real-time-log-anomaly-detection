@@ -17,36 +17,42 @@ def main():
 
     total_batches = (11175629 // config.BATCH_RECORDS_PER_CYCLE) + 1  # 20 batches
 
-    for batch_idx in range(total_batches):
-        print(f"\n=======================================================")
-        print(f" BẮT ĐẦU CHU KỲ BATCH #{batch_idx + 1}/{total_batches} (575,061 DOCS)")
-        print(f"=======================================================")
+    while True:
+        last_state = state_col.find_one({"_id": "current_status"})
+        if last_state:
+            start_batch = (last_state.get("batch_idx", 0) + 1) if last_state.get("stage") == "CLEANING_MONGODB_ATLAS" else last_state.get("batch_idx", 0)
+        else:
+            start_batch = 0
 
-        # Bước 1: Tải 575.061 dòng từ Hugging Face & Upload lên MongoDB Atlas
-        run_step(["python", "1_upload_hf_to_mongodb.py", "--batch_idx", str(batch_idx)])
+        if start_batch >= total_batches:
+            print("[Orchestrator] Đã hoàn tất toàn bộ 20 batches (11,175,629 dòng)! Bắt đầu chu kỳ kiểm tra & bổ sung mới...")
+            start_batch = 0
 
-        # Bước 2: Download từ MongoDB Atlas & Huấn luyện / Cập nhật mô hình
-        state_col.update_one({"_id": "current_status"}, {"$set": {"stage": "TRAINING_MODEL"}})
-        run_step(["python", "2_download_mongo_and_train.py"])
+        for batch_idx in range(start_batch, total_batches):
+            print(f"\n=======================================================")
+            print(f" CHU KỲ VÒNG LẶP BATCH #{batch_idx + 1}/{total_batches} (575,061 DOCS)")
+            print(f"=======================================================")
 
-        # Bước 3: Bắn luồng dữ liệu từ MongoDB Atlas qua Kafka -> Spark -> Streamlit
-        state_col.update_one({"_id": "current_status"}, {"$set": {"stage": "STREAMING_TO_SPARK"}})
-        run_step(["python", "3_mongo_to_kafka_producer.py", "--rate", "2500", "--limit", "50000"])
+            # File 1: Tải từ Hugging Face -> Kiểm tra tồn tại -> Upload MongoDB Atlas & Lưu CSV
+            run_step(["python", "upload_hf_to_mongodb.py", "--batch_idx", str(batch_idx)])
 
-        # Đợi Spark xử lý xong các micro-batch cuối cùng và ghi lên Atlas
-        print("[Orchestrator] Đợi 8 giây để Spark hoàn tất ghi kết quả lên MongoDB Atlas...")
-        time.sleep(8)
+            # File 2: Tải từ MongoDB Atlas & Huấn luyện mô hình
+            state_col.update_one({"_id": "current_status"}, {"$set": {"stage": "TRAINING_MODEL"}})
+            run_step(["python", "download_mongo_and_train.py"])
 
-        # Bước 4: Xóa sạch toàn bộ dữ liệu trên MongoDB Atlas để chuẩn bị nạp Batch mới
-        state_col.update_one({"_id": "current_status"}, {"$set": {"stage": "CLEANING_MONGODB_ATLAS"}})
-        raw_col.drop()
-        # Giữ lại 2.000 bản ghi dự đoán gần nhất để biểu đồ Streamlit không bị trắng trơn khi chuyển batch
-        latest_ids = [d["_id"] for d in pred_col.find({}, {"_id": 1}).sort("processed_at", -1).limit(2000)]
-        if latest_ids:
-            pred_col.delete_many({"_id": {"$nin": latest_ids}})
-        print(f"[Batch #{batch_idx}] Đã dọn sạch dữ liệu cũ trên MongoDB Atlas! Chuyển sang Batch #{batch_idx + 1}...")
+            # File 3: Đọc toàn bộ 100% bản ghi từ MongoDB Atlas -> Kafka
+            state_col.update_one({"_id": "current_status"}, {"$set": {"stage": "STREAMING_ALL_ROWS_TO_KAFKA"}})
+            run_step(["python", "mongo_to_kafka_producer.py", "--rate", "10000"])
 
-    print("\nHOÀN TẤT TOÀN BỘ 20 BATCHES (11,175,629 DÒNG)!")
+            # Chờ File 4 (Spark) xử lý xong micro-batch cuối cùng và ghi vào CSV
+            print("[Orchestrator] Đợi 15 giây để Spark hoàn tất ghi kết quả vào CSV & MongoDB...")
+            time.sleep(15)
+
+            # Dọn sạch MongoDB Atlas để giải phóng dung lượng 512MB (Dữ liệu CSV cục bộ được giữ nguyên 100%)
+            state_col.update_one({"_id": "current_status"}, {"$set": {"stage": "CLEANING_MONGODB_ATLAS"}})
+            raw_col.drop()
+            pred_col.drop()
+            print(f"[Batch #{batch_idx + 1}/20] Đã giải phóng MongoDB Atlas! Tiếp tục vòng lặp Batch kế tiếp...")
 
 if __name__ == "__main__":
     main()
